@@ -40,7 +40,7 @@ class CliTests(unittest.TestCase):
 
     def test_version(self):
         result = self.run_cli('--version')
-        self.assertEqual(result.stdout.strip(), 'vps_edit.py 0.1.0')
+        self.assertEqual(result.stdout.strip(), 'vps_edit.py 0.2.0')
 
     def test_inferred_range_inline_replacement_and_delete(self):
         self.run_cli(
@@ -245,6 +245,161 @@ class CliTests(unittest.TestCase):
         records = self.records()
         self.assertEqual(len(records), 12)
         self.assertTrue(all(record['operation'] == 'replace' for record in records))
+
+    def test_escaped_multiline_text_and_unicode_stay_intact(self):
+        self.target.write_text('开头\n旧值\n结尾\n', encoding='utf-8')
+        self.run_cli(
+            'replace', self.target,
+            '--expect-old-text-escaped', r'旧值\n结尾',
+            '--text-escaped', r'新值\n第二行',
+        )
+        self.assertEqual(self.target.read_text(encoding='utf-8'), '开头\n新值\n第二行\n')
+
+    def test_literal_text_does_not_decode_backslash_n(self):
+        self.run_cli(
+            'replace', self.target,
+            '--expect-old-text', 'beta', '--text', r'BETA\nLITERAL',
+        )
+        self.assertIn(r'BETA\nLITERAL', self.target.read_text(encoding='utf-8'))
+
+    def test_replace_repeated_text_by_occurrence_and_all(self):
+        self.target.write_text('same\nsame\nsame\n', encoding='utf-8')
+        self.run_cli(
+            'replace', self.target, '--expect-old-text', 'same',
+            '--text', 'SECOND', '--occurrence', '2',
+        )
+        self.assertEqual(self.target.read_text(encoding='utf-8'), 'same\nSECOND\nsame\n')
+        self.run_cli(
+            'replace', self.target, '--expect-old-text', 'same',
+            '--text', 'ALL', '--all',
+        )
+        self.assertEqual(self.target.read_text(encoding='utf-8'), 'ALL\nSECOND\nALL\n')
+
+    def test_ignore_space_is_explicit_and_preserves_replacement(self):
+        self.target.write_text('const value =  one  +\n  two;\n', encoding='utf-8')
+        self.run_cli(
+            'replace', self.target,
+            '--expect-old-text-escaped', r'value = one +\ntwo',
+            '--text', 'value = result', '--ignore-space',
+        )
+        self.assertEqual(self.target.read_text(encoding='utf-8'), 'const value = result;\n')
+
+    def test_replace_file_current_reads_pipe_without_manual_sha(self):
+        self.run_cli(
+            'replace-file', self.target, '--current', input_text='piped\ncontent\n',
+        )
+        self.assertEqual(self.target.read_text(encoding='utf-8'), 'piped\ncontent\n')
+
+    def test_apply_patch_custom_multi_hunk_one_backup_per_file(self):
+        self.target.write_text('alpha\nbeta\ngamma\nbeta\n', encoding='utf-8')
+        patch = '''*** Begin Patch
+*** Update File: target.txt
+@@
+ alpha
+-beta
++BETA
+ gamma
+*** Update File: target.txt
+@@
+ gamma
+-beta
++SECOND
+*** End Patch
+'''
+        self.run_cli('apply-patch', '-d', self.root, input_text=patch)
+        self.assertEqual(
+            self.target.read_text(encoding='utf-8'),
+            'alpha\nBETA\ngamma\nSECOND\n',
+        )
+        self.assertEqual(len(list((self.state / 'backups').glob('**/*.bak'))), 1)
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.records()[0]['operation'], 'apply-patch')
+
+    def test_apply_patch_standard_git_diff_from_pipe(self):
+        patch = '''diff --git a/target.txt b/target.txt
+index 1111111..2222222 100644
+--- a/target.txt
++++ b/target.txt
+@@ -1,3 +1,3 @@
+ alpha
+-beta
++BETA
+ gamma
+'''
+        self.run_cli('apply-patch', '-d', self.root, input_text=patch)
+        self.assertEqual(self.target.read_text(encoding='utf-8'), 'alpha\nBETA\ngamma\n')
+
+    def test_apply_patch_validates_all_files_before_writing(self):
+        first = self.root / 'first.py'
+        second = self.root / 'second.py'
+        first.write_text('value = 1\n', encoding='utf-8')
+        second.write_text('other = 2\n', encoding='utf-8')
+        patch = '''*** Begin Patch
+*** Update File: first.py
+@@
+-value = 1
++value = 3
+*** Update File: second.py
+@@
+-other = 2
++other =
+*** End Patch
+'''
+        result = self.run_cli('apply-patch', '-d', self.root, input_text=patch, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(first.read_text(encoding='utf-8'), 'value = 1\n')
+        self.assertEqual(second.read_text(encoding='utf-8'), 'other = 2\n')
+        self.assertEqual(self.records(), [])
+        self.assertFalse((self.state / 'backups').exists())
+
+    def test_apply_patch_rejects_path_escape(self):
+        outside = self.root.parent / 'outside-vps-edit-test.txt'
+        outside.write_text('safe\n', encoding='utf-8')
+        self.addCleanup(outside.unlink, missing_ok=True)
+        patch = '''*** Begin Patch
+*** Update File: ../outside-vps-edit-test.txt
+@@
+-safe
++changed
+*** End Patch
+'''
+        result = self.run_cli('apply-patch', '-d', self.root, input_text=patch, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('escapes --directory', result.stderr)
+        self.assertEqual(outside.read_text(encoding='utf-8'), 'safe\n')
+
+    def test_apply_patch_preserves_missing_eof_newline(self):
+        self.target.write_bytes(b'alpha\nbeta')
+        patch = '''--- a/target.txt
++++ b/target.txt
+@@ -1,2 +1,2 @@
+ alpha
+-beta
+\\ No newline at end of file
++BETA
+\\ No newline at end of file
+'''
+        self.run_cli('apply-patch', '-d', self.root, input_text=patch)
+        self.assertEqual(self.target.read_bytes(), b'alpha\nBETA')
+
+    def test_apply_patch_does_not_confuse_content_with_file_headers(self):
+        self.target.write_text(
+            '--- old-looking-content\n+++ old-plus-content\nkeep\n', encoding='utf-8',
+        )
+        patch = '''--- a/target.txt
++++ b/target.txt
+@@ -1,3 +1,3 @@
+---- old-looking-content
+-+++ old-plus-content
++--- new-looking-content
+++++ new-plus-content
+ keep
+'''
+        self.run_cli('apply-patch', '-d', self.root, input_text=patch)
+        self.assertEqual(
+            self.target.read_text(encoding='utf-8'),
+            '--- new-looking-content\n+++ new-plus-content\nkeep\n',
+        )
 
 
 if __name__ == '__main__':

@@ -5,17 +5,19 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 XDG_STATE_HOME = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local' / 'state'))
 OPS_ROOT = Path(os.environ.get('VPS_EDIT_HOME', XDG_STATE_HOME / 'vps-edit')).expanduser()
 LOG_DIR = OPS_ROOT / 'logs'
@@ -364,21 +366,52 @@ def load_text_file(path_arg):
     return decode_text(read_bytes(path), path)
 
 
-def load_input(path_arg, *, inline=None, stdin=False, delete=False, label='text'):
-    selected = sum((inline is not None, stdin or path_arg == '-', delete))
+def decode_escaped_text(value, label):
+    escapes = {'n': '\n', 'r': '\r', 't': '\t', '\\': '\\', '"': '"', "'": "'"}
+    result = []
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char != '\\':
+            result.append(char)
+            index += 1
+            continue
+        if index + 1 >= len(value) or value[index + 1] not in escapes:
+            shown = '\\' if index + 1 >= len(value) else f'\\{value[index + 1]}'
+            die(f'{label}: unsupported escape sequence {shown!r}')
+        result.append(escapes[value[index + 1]])
+        index += 2
+    return ''.join(result)
+
+def stdin_is_redirected():
+    try:
+        mode = os.fstat(sys.stdin.fileno()).st_mode
+    except (AttributeError, OSError):
+        return False
+    return stat.S_ISFIFO(mode) or stat.S_ISREG(mode) or stat.S_ISSOCK(mode)
+
+
+def load_input(
+    path_arg, *, inline=None, escaped=None, stdin=False, delete=False,
+    label='text', auto_stdin=False,
+):
+    piped = auto_stdin and path_arg is None and stdin_is_redirected()
+    selected = sum((inline is not None, escaped is not None, stdin or path_arg == '-', delete))
     if selected > 1:
-        die(f'{label}: choose only one of a file, inline text, stdin, or --delete')
+        die(f'{label}: choose only one of a file, inline text, escaped text, stdin, or --delete')
     if delete:
         return ''
     if inline is not None:
         return inline
-    if stdin or path_arg == '-':
+    if escaped is not None:
+        return decode_escaped_text(escaped, label)
+    if stdin or path_arg == '-' or (selected == 0 and piped):
         try:
             return sys.stdin.read()
         except OSError as exc:
             die(f'cannot read stdin: {exc}')
     if path_arg is None:
-        die(f'{label}: provide a file, -, inline text, or --delete')
+        die(f'{label}: provide a file, -, inline text, escaped text, stdin, or --delete')
     return load_text_file(path_arg)
 
 
@@ -386,9 +419,11 @@ def load_replacement(args, path_arg):
     return load_input(
         path_arg,
         inline=getattr(args, 'text', None),
+        escaped=getattr(args, 'text_escaped', None),
         stdin=getattr(args, 'stdin', False),
         delete=getattr(args, 'delete', False),
         label='replacement',
+        auto_stdin=True,
     )
 
 
@@ -401,8 +436,39 @@ def load_expected(args, file_attr='expect_old', text_attr='expect_old_text'):
     return load_input(
         getattr(args, file_attr, None),
         inline=getattr(args, text_attr, None),
+        escaped=getattr(args, f'{text_attr}_escaped', None),
         label='expected old content',
     )
+
+
+def find_text_spans(text, wanted, ignore_space=False):
+    if not wanted:
+        die('old content must not be empty')
+    if not ignore_space:
+        return [match.span() for match in re.finditer(re.escape(wanted), text)]
+    pieces = re.split(r'(\s+)', wanted)
+    pattern = ''.join(r'\s+' if piece.isspace() else re.escape(piece) for piece in pieces)
+    return [match.span() for match in re.finditer(pattern, text)]
+
+
+def replace_selected_spans(text, spans, replacement, occurrence=None, replace_all=False):
+    if occurrence is not None and replace_all:
+        die('choose only one of --occurrence or --all')
+    if occurrence is not None:
+        if occurrence < 1 or occurrence > len(spans):
+            die(f'occurrence {occurrence} out of range; matched {len(spans)} times')
+        spans = [spans[occurrence - 1]]
+    elif not replace_all and len(spans) != 1:
+        die(
+            f'old text must match exactly once, matched {len(spans)}; '
+            'use --occurrence N or --all to select repeated matches'
+        )
+    if not spans:
+        die('old text matched 0 times')
+    result = text
+    for start, end in reversed(spans):
+        result = result[:start] + replacement + result[end:]
+    return result
 
 
 def cmd_check(args):
@@ -427,7 +493,11 @@ def cmd_check(args):
 def cmd_replace(args):
     path = resolve_file(args.path)
     old_text = decode_text(read_bytes(path), path)
-    if getattr(args, 'expect_old', None) or getattr(args, 'expect_old_text', None) is not None:
+    if (
+        getattr(args, 'expect_old', None)
+        or getattr(args, 'expect_old_text', None) is not None
+        or getattr(args, 'expect_old_text_escaped', None) is not None
+    ):
         old = load_expected(args)
     else:
         if args.old_file is None:
@@ -435,10 +505,11 @@ def cmd_replace(args):
         old = load_text_file(args.old_file)
     old = normalize_for_target(old_text, old)
     new = normalize_for_target(old_text, load_replacement(args, args.new_file))
-    count = old_text.count(old)
-    if count != 1:
-        die(f'old text must match exactly once, matched {count}')
-    apply_text_change(path, old_text, old_text.replace(old, new, 1), 'replace', args)
+    spans = find_text_spans(old_text, old, args.ignore_space)
+    new_text = replace_selected_spans(
+        old_text, spans, new, occurrence=args.occurrence, replace_all=args.all,
+    )
+    apply_text_change(path, old_text, new_text, 'replace', args)
 
 
 def resolve_marker_offset(old_text, marker, expected_context):
@@ -527,11 +598,274 @@ def cmd_replace_around(args):
 
 
 def cmd_replace_file(args):
+    if not args.expect_sha256 and not args.current:
+        die('replace-file requires --expect-sha256 HASH or --current')
     path = resolve_file(args.path)
     old_text = decode_text(read_bytes(path), path)
     replacement = load_replacement(args, args.text_file)
     new_text = normalize_for_target(old_text, replacement, preserve_eof=True)
     apply_text_change(path, old_text, new_text, 'replace-file', args)
+
+
+def normalize_patch_path(value, base_dir):
+    value = value.strip().split('\t', 1)[0]
+    if value in ('/dev/null', ''):
+        die('patch creation and deletion are not supported')
+    if value.startswith(('a/', 'b/')):
+        value = value[2:]
+    candidate = Path(value)
+    if candidate.is_absolute():
+        die(f'patch path must be relative: {value}')
+    path = (base_dir / candidate).resolve()
+    try:
+        path.relative_to(base_dir)
+    except ValueError:
+        die(f'patch path escapes --directory: {value}')
+    return resolve_file(path)
+
+
+def parse_hunk_lines(lines, start, *, require_header):
+    hunks = []
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith(('*** Update File:', '*** End Patch', '--- ')):
+            break
+        if not line.startswith('@@'):
+            if not line.strip():
+                index += 1
+                continue
+            die(f'expected hunk header, got: {line.rstrip()}')
+        header = line.rstrip('\r\n')
+        match = re.match(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$', header)
+        old_start = int(match.group(1)) if match else None
+        if require_header and not match:
+            die(f'invalid unified hunk header: {header}')
+        expected_old = int(match.group(2) or 1) if match else None
+        expected_new = int(match.group(4) or 1) if match else None
+        actual_old = actual_new = 0
+        index += 1
+        body = []
+        while index < len(lines):
+            line = lines[index]
+            if line.startswith('\\ No newline at end of file'):
+                if not body:
+                    die('no-newline marker has no preceding hunk line')
+                body[-1] = body[-1].rstrip('\r\n')
+                index += 1
+                continue
+            if match and actual_old == expected_old and actual_new == expected_new:
+                break
+            if not match and line.startswith(('@@', '*** Update File:', '*** End Patch')):
+                break
+            if not line or line[0] not in ' +-':
+                die(f'invalid patch hunk line: {line.rstrip()}')
+            if line[0] in ' -':
+                actual_old += 1
+            if line[0] in ' +':
+                actual_new += 1
+            if match and (actual_old > expected_old or actual_new > expected_new):
+                die(
+                    f'hunk line counts exceed header: expected '
+                    f'-{expected_old}/+{expected_new}'
+                )
+            body.append(line)
+            index += 1
+        if not body:
+            die('empty patch hunk')
+        if match and (actual_old, actual_new) != (expected_old, expected_new):
+            die(
+                f'hunk line counts do not match header: expected '
+                f'-{expected_old}/+{expected_new}, got -{actual_old}/+{actual_new}'
+            )
+        hunks.append((old_start, body))
+    if not hunks:
+        die('patch file section contains no hunks')
+    return hunks, index
+
+def parse_patch(text, base_dir):
+    lines = text.splitlines(keepends=True)
+    sections = []
+    index = 0
+    custom = bool(lines and lines[0].rstrip('\r\n') == '*** Begin Patch')
+    if custom:
+        index = 1
+        while index < len(lines):
+            line = lines[index]
+            if line.rstrip('\r\n') == '*** End Patch':
+                index += 1
+                break
+            if line.startswith(('*** Add File:', '*** Delete File:', '*** Move to:')):
+                die('patch creation, deletion, and rename are not supported')
+            if not line.startswith('*** Update File:'):
+                die(f'expected *** Update File, got: {line.rstrip()}')
+            path = normalize_patch_path(line.split(':', 1)[1], base_dir)
+            hunks, index = parse_hunk_lines(lines, index + 1, require_header=False)
+            sections.append((path, hunks))
+        else:
+            die('missing *** End Patch')
+        if any(line.strip() for line in lines[index:]):
+            die('unexpected content after *** End Patch')
+    else:
+        while index < len(lines):
+            if not lines[index].strip():
+                index += 1
+                continue
+            if lines[index].startswith('diff --git '):
+                index += 1
+                while index < len(lines) and not lines[index].startswith('--- '):
+                    if lines[index].startswith((
+                        'new file mode ', 'deleted file mode ', 'rename from ', 'rename to ',
+                    )):
+                        die('patch creation, deletion, and rename are not supported')
+                    if not lines[index].startswith((
+                        'index ', 'old mode ', 'new mode ', 'similarity index ',
+                    )):
+                        die(f'unsupported git patch header: {lines[index].rstrip()}')
+                    index += 1
+            if index >= len(lines) or not lines[index].startswith('--- '):
+                shown = '<end of patch>' if index >= len(lines) else lines[index].rstrip()
+                die(f'expected unified diff --- header, got: {shown}')
+            old_name = lines[index][4:]
+            index += 1
+            if index >= len(lines) or not lines[index].startswith('+++ '):
+                die('unified diff is missing +++ header')
+            new_name = lines[index][4:]
+            index += 1
+            old_path = normalize_patch_path(old_name, base_dir)
+            new_path = normalize_patch_path(new_name, base_dir)
+            if old_path != new_path:
+                die('patch rename is not supported')
+            hunks, index = parse_hunk_lines(lines, index, require_header=True)
+            sections.append((old_path, hunks))
+    if not sections:
+        die('patch contains no file updates')
+    return sections
+
+
+def patch_hunk_text(body, prefix, newline):
+    result = []
+    for line in body:
+        if line[0] in prefix:
+            result.append(normalize_newlines(line[1:], newline))
+    return ''.join(result)
+
+
+def apply_patch_hunks(path, old_text, hunks):
+    text = old_text
+    offset = 0
+    for old_start, body in hunks:
+        newline = detect_newline(text)
+        wanted = patch_hunk_text(body, ' -', newline)
+        replacement = patch_hunk_text(body, ' +', newline)
+        if not wanted:
+            die(f'{path}: insertion-only hunks are not supported without existing context')
+        spans = [match.span() for match in re.finditer(re.escape(wanted), text)]
+        selected = None
+        if old_start is not None:
+            lines = text.splitlines(keepends=True)
+            guess_line = max(1, old_start + offset)
+            guess = sum(len(line) for line in lines[:guess_line - 1])
+            selected = next((span for span in spans if span[0] == guess), None)
+        if selected is None:
+            if len(spans) != 1:
+                die(f'{path}: hunk context matched {len(spans)} locations')
+            selected = spans[0]
+        start, end = selected
+        text = text[:start] + replacement + text[end:]
+        old_lines = sum(1 for line in body if line[0] in ' -')
+        new_lines = sum(1 for line in body if line[0] in ' +')
+        offset += new_lines - old_lines
+    return preserve_eof_newline(old_text, text, detect_newline(old_text))
+
+
+def apply_batch_changes(changes, operation, args):
+    prepared = []
+    try:
+        for path, old_text, new_text in changes:
+            if old_text == new_text:
+                die(f'{path}: patch produced no changes')
+            require_confirm(path, args)
+            before_data = old_text.encode('utf-8')
+            new_data = new_text.encode('utf-8')
+            candidate = make_candidate(path, new_data)
+            prepared.append((path, old_text, new_text, before_data, new_data, candidate))
+        for path, _, _, _, new_data, candidate in prepared:
+            validate_candidate(path, candidate, new_data, args)
+        with ExitStack() as stack:
+            for path in sorted((item[0] for item in prepared), key=str):
+                stack.enter_context(target_lock(path))
+            for path, _, _, before_data, _, _ in prepared:
+                require_unchanged(path, before_data, 'while the patch was being prepared')
+            if args.dry_run:
+                for path, old_text, new_text, before_data, new_data, _ in prepared:
+                    print(f'dry-run: {path}')
+                    print(f'before_sha256: {sha256_bytes(before_data)}')
+                    print(f'after_sha256: {sha256_bytes(new_data)}')
+                    print('diff:')
+                    print(diff_text(path, old_text, new_text), end='')
+                return
+            backups = {}
+            for path, _, _, before_data, _, _ in prepared:
+                backups[path] = backup_file(path, sha256_bytes(before_data))
+            for path, _, _, before_data, _, _ in prepared:
+                require_unchanged(path, before_data, 'while patch backups were being created')
+            committed = []
+            try:
+                for path, _, _, _, _, candidate in prepared:
+                    os.replace(candidate, path)
+                    committed.append(path)
+            except OSError as exc:
+                rollback_errors = []
+                for committed_path in reversed(committed):
+                    try:
+                        rollback_data = read_bytes(backups[committed_path])
+                        rollback_candidate = make_candidate(committed_path, rollback_data)
+                        os.replace(rollback_candidate, committed_path)
+                    except (OSError, SystemExit) as rollback_exc:
+                        rollback_errors.append(f'{committed_path}: {rollback_exc}')
+                detail = '; '.join(rollback_errors) if rollback_errors else 'all committed files rolled back'
+                die(f'patch commit failed: {exc}; {detail}', code=1)
+        for path, old_text, new_text, before_data, new_data, _ in prepared:
+            backup = backups[path]
+            record = {
+                'time': now_iso(), 'operation': operation, 'path': str(path),
+                'backup': str(backup), 'before_sha256': sha256_bytes(before_data),
+                'after_sha256': sha256_bytes(new_data),
+            }
+            record_committed_change(record, path, backup)
+            print(f'edited: {path}')
+            print(f'backup: {backup}')
+            print('diff:')
+            print(diff_text(path, old_text, new_text), end='')
+    finally:
+        for item in prepared:
+            candidate = item[-1]
+            if candidate.exists():
+                candidate.unlink()
+
+
+def cmd_apply_patch(args):
+    patch_text = load_input(
+        args.patch_file, stdin=args.stdin, label='patch', auto_stdin=True,
+    )
+    base_dir = Path(args.directory).expanduser().resolve()
+    if not base_dir.exists() or not base_dir.is_dir():
+        die(f'patch directory does not exist: {base_dir}')
+    grouped = {}
+    order = []
+    for path, hunks in parse_patch(patch_text, base_dir):
+        if path not in grouped:
+            grouped[path] = []
+            order.append(path)
+        grouped[path].extend(hunks)
+    changes = []
+    for path in order:
+        old_text = decode_text(read_bytes(path), path)
+        new_text = apply_patch_hunks(path, old_text, grouped[path])
+        changes.append((path, old_text, new_text))
+    apply_batch_changes(changes, 'apply-patch', args)
+
 
 def read_edit_records():
     if not BACKUP_LOG.exists():
@@ -650,13 +984,19 @@ def cmd_restore(args):
     print(f'pre_restore_backup: {restore_backup}')
     print(f'before_sha256: {current_hash}')
     print(f'after_sha256: {backup_hash}')
-def add_common(parser, *, allow_delete=True, require_sha256=False):
-    parser.add_argument('--expect-sha256', required=require_sha256)
+def add_common(parser, *, allow_delete=True, require_sha256=False, include_sha256=True):
+    if include_sha256:
+        parser.add_argument('--expect-sha256', required=require_sha256)
     parser.add_argument('--dry-run', action='store_true', help='show diff without writing')
     parser.add_argument('--stdin', action='store_true', help='read replacement from stdin')
-    parser.add_argument('--text', help='use inline replacement text')
+    input_group = parser.add_mutually_exclusive_group()
+    input_group.add_argument('--text', help='use literal inline replacement text')
+    input_group.add_argument(
+        '--text-escaped',
+        help=r'inline replacement interpreting \n, \r, \t, \\, and escaped quotes',
+    )
     if allow_delete:
-        parser.add_argument('--delete', action='store_true', help='replace selected content with nothing')
+        input_group.add_argument('--delete', action='store_true', help='replace selected content with nothing')
     parser.add_argument(
         '--check-command',
         help='validate candidate before writing; use {file} or $VPS_EDIT_FILE for its path',
@@ -668,7 +1008,11 @@ def add_common(parser, *, allow_delete=True, require_sha256=False):
 def add_expected_old(parser, *, required=True):
     group = parser.add_mutually_exclusive_group(required=required)
     group.add_argument('--expect-old', help='file containing exact original content')
-    group.add_argument('--expect-old-text', help='exact original content supplied inline')
+    group.add_argument('--expect-old-text', help='literal exact original content supplied inline')
+    group.add_argument(
+        '--expect-old-text-escaped',
+        help=r'inline original content interpreting \n, \r, \t, \\, and escaped quotes',
+    )
 
 
 def main():
@@ -680,11 +1024,15 @@ def main():
     p.add_argument('path')
     p.set_defaults(func=cmd_check)
 
-    p = sub.add_parser('replace', help='replace one exact text block')
+    p = sub.add_parser('replace', help='replace selected exact or whitespace-equivalent text')
     p.add_argument('path')
     p.add_argument('old_file', nargs='?', help='legacy positional old-content file')
     p.add_argument('new_file', nargs='?', help='replacement file, or - for stdin')
     add_expected_old(p, required=False)
+    match_group = p.add_mutually_exclusive_group()
+    match_group.add_argument('--occurrence', type=int, help='replace the Nth match (1-based)')
+    match_group.add_argument('--all', action='store_true', help='replace every match')
+    p.add_argument('--ignore-space', action='store_true', help='treat each whitespace run as equivalent')
     add_common(p)
     p.set_defaults(func=cmd_replace)
 
@@ -725,11 +1073,23 @@ def main():
     add_common(p)
     p.set_defaults(func=cmd_replace_around)
 
-    p = sub.add_parser('replace-file', help='replace an entire file guarded by its sha256')
+    p = sub.add_parser('replace-file', help='replace an entire file with a SHA or current-content guard')
     p.add_argument('path')
-    p.add_argument('text_file', nargs='?', help='replacement file, or - for stdin')
-    add_common(p, require_sha256=True)
+    p.add_argument('text_file', nargs='?', help='replacement file; stdin is automatic when piped')
+    guard = p.add_mutually_exclusive_group(required=True)
+    guard.add_argument('--expect-sha256')
+    guard.add_argument('--current', action='store_true', help='guard the content read when this command starts')
+    add_common(p, include_sha256=False)
     p.set_defaults(func=cmd_replace_file)
+    p = sub.add_parser('apply-patch', help='apply common patch text with one backup per changed file')
+    p.add_argument('patch_file', nargs='?', help='patch file; stdin is automatic when piped')
+    p.add_argument('-d', '--directory', default='.', help='base directory for relative patch paths')
+    p.add_argument('--stdin', action='store_true', help='read patch from stdin')
+    p.add_argument('--dry-run', action='store_true', help='show all diffs without writing')
+    p.add_argument('--check-command', help='validate every candidate; use {file} for its path')
+    p.add_argument('--no-check', action='store_true', help='skip automatic syntax validation')
+    p.add_argument('--yes', action='store_true', help='allow protected paths')
+    p.set_defaults(func=cmd_apply_patch)
 
     p = sub.add_parser('log', help='show recent vps-edit records')
     p.add_argument('path', nargs='?', help='optional file path filter')

@@ -2,10 +2,10 @@
 set -eu
 
 PROGRAM='vps-edit'
-VERSION='0.1.0'
+VERSION='0.2.0'
 MIN_PYTHON='3.9'
 DEFAULT_SOURCE="https://raw.githubusercontent.com/niiaua/vps-edit/v${VERSION}/vps_edit.py"
-DEFAULT_SHA256='aebaedbd2ab602504d0ad47fe40034c974c9e0da03e13cedd3ef3405891ec18a'
+DEFAULT_SHA256='6e7571035b7adedd0543a0d2e1f793d0d081df8f35fce1f924670171f9e9db83'
 
 usage() {
     cat <<'EOF'

@@ -10,10 +10,10 @@ export HOME=$TMP/home
 export PATH=$HOME/.local/bin:$PATH
 mkdir -p "$HOME"
 
-"$ROOT/install.sh" --version | grep -q '^vps-edit installer 0.1.0$'
+"$ROOT/install.sh" --version | grep -q '^vps-edit installer 0.2.0$'
 source_sha=$(sha256sum "$ROOT/vps_edit.py" | awk '{print $1}')
 "$ROOT/install.sh" --source "$ROOT/vps_edit.py" --sha256 "$source_sha" --prefix "$HOME/.local"
-vps-edit --version | grep -q '^vps-edit 0.1.0$'
+vps-edit --version | grep -q '^vps-edit 0.2.0$'
 "$ROOT/install.sh" verify --prefix "$HOME/.local"
 
 before=$(sha256sum "$HOME/.local/bin/vps-edit" | awk '{print $1}')

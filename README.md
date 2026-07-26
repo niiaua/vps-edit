@@ -16,10 +16,10 @@ There are no Python package dependencies.
 
 ### One-command install
 
-Install the pinned `v0.1.0` release system-wide:
+Install the pinned `v0.2.0` release system-wide:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.1.0/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.2.0/install.sh | sudo sh
 vps-edit --version
 ```
 
@@ -28,16 +28,16 @@ The versioned installer downloads the matching `vps_edit.py`, verifies its embed
 Install for only the current user by omitting `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.2.0/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Upgrade, verify, or uninstall with the same pinned installer:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.1.0/install.sh | sudo sh -s -- upgrade
-curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.1.0/install.sh | sudo sh -s -- verify
-curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.1.0/install.sh | sudo sh -s -- uninstall --yes
+curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.2.0/install.sh | sudo sh -s -- upgrade
+curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.2.0/install.sh | sudo sh -s -- verify
+curl -fsSL https://raw.githubusercontent.com/niiaua/vps-edit/v0.2.0/install.sh | sudo sh -s -- uninstall --yes
 ```
 
 Review `install.sh` before piping it to a shell if that better fits your trust model. A manual installation remains fully supported.
@@ -81,19 +81,29 @@ vps-edit replace app.py \
   --expect-sha256 HASH
 ```
 
-For multiline content, files or stdin avoid shell quoting ambiguity:
+For short multiline content, keep `--text` literal or explicitly decode common escapes with `--text-escaped`:
+
+```bash
+vps-edit replace app.py \
+  --expect-old-text-escaped 'DEBUG = True\nTRACE = True' \
+  --text-escaped 'DEBUG = False\nTRACE = False'
+```
+
+`--text` never interprets `\n`; this preserves compatibility and prevents accidental escape decoding. For larger blocks, files or stdin avoid shell quoting ambiguity:
 
 ```bash
 vps-edit replace-lines app.py 40 replacement.txt --expect-old original.txt --dry-run
 vps-edit replace-lines app.py 40 replacement.txt --expect-old original.txt
 ```
 
-Replace an entire file using its current hash as a compare-and-swap guard:
+Replace an entire file using either an explicit compare-and-swap hash or the content read when the command starts:
 
 ```bash
-vps-edit replace-file app.py replacement.py --expect-sha256 HASH --dry-run
 vps-edit replace-file app.py replacement.py --expect-sha256 HASH
+cat replacement.py | vps-edit replace-file app.py --current
 ```
+
+`--current` removes the manual hashing step but still verifies that the target did not change while the candidate was prepared. Actual pipes and redirected regular files are read automatically; `/dev/null` is not treated as implicit replacement input.
 
 `END` is inferred from the number of lines in `original.txt`. The original form remains supported:
 
@@ -121,6 +131,29 @@ vps-edit replace-around app.py 'def handler' replacement.txt -C 2 \
   --expect-old original-window.txt
 ```
 
+Select repeated text explicitly instead of making the match unique by hand:
+
+```bash
+vps-edit replace app.jsx --expect-old-text 'className="card"' \
+  --text 'className="panel"' --occurrence 2
+vps-edit replace styles.css --expect-old-text 'color: red' \
+  --text 'color: blue' --all
+```
+
+Use `--ignore-space` only when indentation or line wrapping is expected to differ. Exact matching remains the default.
+
+Apply several JSX/CSS or multi-file changes in one command. Both common `*** Begin Patch` input and standard unified/git diff input are accepted:
+
+```bash
+cat changes.patch | vps-edit apply-patch -d /path/to/project --dry-run
+cat changes.patch | vps-edit apply-patch -d /path/to/project
+
+git diff -- src/App.jsx src/styles.css | \
+  vps-edit apply-patch -d /path/to/project
+```
+
+All target files are parsed and candidate-validated before writing. Multiple hunks for one file produce one backup and one history record for that file. Existing UTF-8 files can be updated; patch-based creation, deletion, rename, absolute paths, and paths escaping `--directory` are rejected.
+
 Review history and recover:
 
 ```bash
@@ -133,12 +166,14 @@ Use an explicit `--index N` to restore an older record shown by the filtered log
 
 ## Input semantics
 
-- Replacement input can come from a file, `-`/`--stdin`, `--text`, or `--delete`.
-- `--expect-old-text` is convenient for one line. Prefer `--expect-old FILE` for multiline blocks.
+- Replacement input can come from a file, `-`/`--stdin`, literal `--text`, escaped `--text-escaped`, or `--delete`. Actual pipes and redirected regular files are auto-detected where documented.
+- `--text-escaped` and `--expect-old-text-escaped` interpret only `\n`, `\r`, `\t`, `\\`, and escaped quotes; other escape sequences are rejected. Unicode text is preserved.
+- Repeated exact matches remain rejected by default. Use `--occurrence N` or `--all` to select them explicitly. `--ignore-space` makes whitespace runs equivalent only when requested.
+- `--expect-old-text` is convenient for one line. Prefer `--expect-old FILE`, escaped text, or patch input for multiline blocks.
 - `replace` deletes exact characters. Deleting text without its newline can leave a blank line.
 - `replace-lines --delete` deletes complete selected lines.
 - All text inputs inherit the target's LF, CRLF, or CR style. Line-based and whole-file edits also preserve whether the target ends with a newline.
-- `replace-file` always requires `--expect-sha256`; `insert-*` requires exact surrounding context; `replace-around` requires the exact selected old window.
+- `replace-file` requires either `--expect-sha256` or `--current`; `insert-*` requires exact surrounding context; `replace-around` requires the exact selected old window.
 - Inserted text is otherwise preserved as supplied. The tool does not guess or trim blank lines.
 
 ## Validation
@@ -169,7 +204,7 @@ Successful edits follow this sequence:
 7. Verify the target again and commit with same-filesystem `os.replace`.
 8. Append the before/after hashes and backup path to the edit log.
 
-The replacement is atomically visible to other processes on normal local filesystems. This is not a crash-consistency or power-loss durability guarantee: files and parent directories are not `fsync`ed.
+The replacement is atomically visible to other processes on normal local filesystems. `apply-patch` validates every candidate first, locks targets in stable order, and creates one backup per changed file. Each file replacement is atomic, but the group is not a filesystem transaction; if a later replacement fails, the tool attempts to restore already replaced files from the new backups and reports any rollback failure. This is not a crash-consistency or power-loss durability guarantee: files and parent directories are not `fsync`ed.
 
 ## Threat model and limits
 
