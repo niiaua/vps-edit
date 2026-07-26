@@ -4,6 +4,29 @@
 
 It is intended for shell automation, remote operators, and coding agents that need a smaller and more auditable write surface than a general-purpose editor.
 
+## Strengths and trade-offs
+
+### Strengths
+
+- Guarded edits reduce stale-file and wrong-location changes by checking expected content, context, SHA-256, or the current file before writing.
+- Every successful edit creates a verified backup and an audit record with before/after hashes, making recovery straightforward.
+- Candidate files are validated before atomic replacement. Built-in checks cover Python, JavaScript, JSON, and shell syntax, with custom checks available.
+- `apply-patch` validates all candidates before writing, creates one backup per changed file, and attempts rollback if a later replacement fails.
+- It preserves LF/CRLF/CR style, EOF newline state, mode, owner, and group.
+- It is lightweight: one Python script, no Python packages, services, or system-configuration changes.
+
+### Trade-offs and limits
+
+- It is more deliberate than `sed` or an interactive editor: callers must provide expected content, context, a hash, or an explicit selection.
+- It targets existing UTF-8 text files, not binary files, arbitrary encodings, or AST-aware refactoring.
+- Patch mode intentionally rejects file creation, deletion, renames, absolute paths, and paths escaping the selected directory.
+- Multi-file patching is not a filesystem transaction. Replacements are atomic and rollback is attempted, but a severe system or filesystem failure can still leave partial results.
+- Syntax checks do not replace project builds, linters, migrations, integration tests, or service-health checks.
+- It is not a sandbox or privilege boundary. The caller keeps the same permissions, and `--check-command` runs trusted shell input.
+- Atomic replacement may not preserve ACLs, extended attributes, capabilities, SELinux labels, hard-link identity, or sparse layout.
+
+In short, `vps-edit` trades some editing speed and convenience for explicit guards, verified recovery points, auditability, and safer automation.
+
 ## Requirements
 
 - Linux or another Unix with `fcntl.flock`
